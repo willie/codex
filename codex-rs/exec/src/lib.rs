@@ -273,6 +273,7 @@ pub async fn run_main(cli: Cli, codex_linux_sandbox_exe: Option<PathBuf>) -> any
         });
     }
 
+    let mut config = config;
     if oss {
         // We're in the oss section, so provider_id should be Some
         // Let's handle None case gracefully though just in case
@@ -285,9 +286,17 @@ pub async fn run_main(cli: Cli, codex_linux_sandbox_exe: Option<PathBuf>) -> any
                 ));
             }
         };
-        ensure_oss_provider_ready(provider_id, &config)
+        let oss_result = ensure_oss_provider_ready(provider_id, &config)
             .await
             .map_err(|e| anyhow::anyhow!("OSS setup failed: {e}"))?;
+
+        // Apply discovered context window if user hasn't configured one
+        if config.model_context_window.is_none() {
+            if let Some(discovered) = oss_result.discovered_context_window {
+                info!("Using discovered context window: {} tokens", discovered);
+                config.model_context_window = Some(discovered);
+            }
+        }
     }
 
     let default_cwd = config.cwd.to_path_buf();

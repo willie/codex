@@ -305,6 +305,7 @@ pub async fn run_main(
     let feedback_layer = feedback.logger_layer();
     let feedback_metadata_layer = feedback.metadata_layer();
 
+    let mut config = config;
     if cli.oss && model_provider_override.is_some() {
         // We're in the oss section, so provider_id should be Some
         // Let's handle None case gracefully though just in case
@@ -317,7 +318,15 @@ pub async fn run_main(
                 ));
             }
         };
-        ensure_oss_provider_ready(provider_id, &config).await?;
+        let oss_result = ensure_oss_provider_ready(provider_id, &config).await?;
+
+        // Apply discovered context window if user hasn't configured one
+        if config.model_context_window.is_none() {
+            if let Some(discovered) = oss_result.discovered_context_window {
+                tracing::info!("Using discovered context window: {} tokens", discovered);
+                config.model_context_window = Some(discovered);
+            }
+        }
     }
 
     let otel = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

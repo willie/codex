@@ -18,6 +18,13 @@ use codex_core::config::Config;
 
 const OLLAMA_CONNECTION_ERROR: &str = "No running Ollama server detected. Start it with: `ollama serve` (after installing). Install instructions: https://github.com/ollama/ollama?tab=readme-ov-file#ollama";
 
+/// Information about an Ollama model retrieved from the /api/show endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct OllamaModelInfo {
+    /// The context window size (num_ctx) if discovered.
+    pub context_window: Option<i64>,
+}
+
 /// Client for interacting with a local Ollama instance.
 pub struct OllamaClient {
     client: reqwest::Client,
@@ -152,6 +159,49 @@ impl OllamaClient {
         }
     }
 
+    /// Fetch model information from Ollama's /api/show endpoint.
+    /// Returns model info including the context window size if available.
+    pub async fn fetch_model_info(&self, model: &str) -> io::Result<Option<OllamaModelInfo>> {
+        let show_url = format!("{}/api/show", self.host_root.trim_end_matches('/'));
+        let resp = self
+            .client
+            .post(&show_url)
+            .json(&serde_json::json!({"name": model}))
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!("Failed to fetch model info from Ollama: {err}");
+                io::Error::other(err)
+            })?;
+
+        if !resp.status().is_success() {
+            tracing::debug!(
+                "Ollama /api/show returned non-success status: {}",
+                resp.status()
+            );
+            return Ok(None);
+        }
+
+        let val = resp.json::<JsonValue>().await.map_err(|err| {
+            tracing::warn!("Failed to parse Ollama /api/show response: {err}");
+            io::Error::other(err)
+        })?;
+
+        // Try to extract num_ctx from the parameters string first
+        let context_window = val
+            .get("parameters")
+            .and_then(|p| p.as_str())
+            .and_then(parse_num_ctx_from_params)
+            // Fall back to modelfile if parameters doesn't have num_ctx
+            .or_else(|| {
+                val.get("modelfile")
+                    .and_then(|m| m.as_str())
+                    .and_then(parse_num_ctx_from_modelfile)
+            });
+
+        Ok(Some(OllamaModelInfo { context_window }))
+    }
+
     /// Start a model pull and emit streaming events. The returned stream ends when
     /// a Success event is observed or the server closes the connection.
     pub async fn pull_model_stream(
@@ -258,6 +308,43 @@ impl OllamaClient {
             uses_openai_compat: false,
         }
     }
+}
+
+/// Parse num_ctx from the parameters string returned by /api/show.
+/// The parameters string contains lines like "num_ctx 4096" or "num_ctx                  4096".
+pub(crate) fn parse_num_ctx_from_params(params: &str) -> Option<i64> {
+    for line in params.lines() {
+        let line = line.trim();
+        if line.starts_with("num_ctx") {
+            // Split on whitespace and get the value
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Ok(value) = parts[1].parse::<i64>() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse num_ctx from the modelfile string returned by /api/show.
+/// The modelfile contains lines like "PARAMETER num_ctx 4096".
+pub(crate) fn parse_num_ctx_from_modelfile(modelfile: &str) -> Option<i64> {
+    for line in modelfile.lines() {
+        let line = line.trim();
+        let upper = line.to_uppercase();
+        if upper.starts_with("PARAMETER") && upper.contains("NUM_CTX") {
+            // Split on whitespace: ["PARAMETER", "num_ctx", "4096"]
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Ok(value) = parts[2].parse::<i64>() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -410,5 +497,156 @@ mod tests {
             .err()
             .expect("expected error");
         assert_eq!(OLLAMA_CONNECTION_ERROR, err.to_string());
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_params_simple() {
+        let params = "num_ctx 4096\ntemperature 0.7";
+        assert_eq!(parse_num_ctx_from_params(params), Some(4096));
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_params_with_extra_whitespace() {
+        let params = "num_ctx                  131072";
+        assert_eq!(parse_num_ctx_from_params(params), Some(131072));
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_params_missing() {
+        let params = "temperature 0.7\ntop_p 0.9";
+        assert_eq!(parse_num_ctx_from_params(params), None);
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_params_empty() {
+        assert_eq!(parse_num_ctx_from_params(""), None);
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_modelfile_simple() {
+        let modelfile = "FROM llama3.2:3b\nPARAMETER num_ctx 8192\nPARAMETER temperature 0.7";
+        assert_eq!(parse_num_ctx_from_modelfile(modelfile), Some(8192));
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_modelfile_lowercase() {
+        let modelfile = "FROM llama3.2:3b\nparameter num_ctx 16384";
+        assert_eq!(parse_num_ctx_from_modelfile(modelfile), Some(16384));
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_modelfile_missing() {
+        let modelfile = "FROM llama3.2:3b\nPARAMETER temperature 0.7";
+        assert_eq!(parse_num_ctx_from_modelfile(modelfile), None);
+    }
+
+    #[test]
+    fn test_parse_num_ctx_from_modelfile_empty() {
+        assert_eq!(parse_num_ctx_from_modelfile(""), None);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_model_info_happy_path() {
+        if std::env::var(codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR).is_ok() {
+            tracing::info!(
+                "{} is set; skipping test_fetch_model_info_happy_path",
+                codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR
+            );
+            return;
+        }
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/show"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(
+                    serde_json::json!({
+                        "parameters": "num_ctx 32768\ntemperature 0.7",
+                        "modelfile": "FROM llama3.2:3b"
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::from_host_root(server.uri());
+        let info = client
+            .fetch_model_info("llama3.2:3b")
+            .await
+            .expect("fetch model info")
+            .expect("model info should be Some");
+        assert_eq!(info.context_window, Some(32768));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_model_info_fallback_to_modelfile() {
+        if std::env::var(codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR).is_ok() {
+            tracing::info!(
+                "{} is set; skipping test_fetch_model_info_fallback_to_modelfile",
+                codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR
+            );
+            return;
+        }
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/show"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(
+                    serde_json::json!({
+                        "parameters": "temperature 0.7",
+                        "modelfile": "FROM llama3.2:3b\nPARAMETER num_ctx 65536"
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::from_host_root(server.uri());
+        let info = client
+            .fetch_model_info("llama3.2:3b")
+            .await
+            .expect("fetch model info")
+            .expect("model info should be Some");
+        assert_eq!(info.context_window, Some(65536));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_model_info_no_context_window() {
+        if std::env::var(codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR).is_ok() {
+            tracing::info!(
+                "{} is set; skipping test_fetch_model_info_no_context_window",
+                codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR
+            );
+            return;
+        }
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/show"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(
+                    serde_json::json!({
+                        "parameters": "temperature 0.7",
+                        "modelfile": "FROM llama3.2:3b"
+                    })
+                    .to_string(),
+                    "application/json",
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = OllamaClient::from_host_root(server.uri());
+        let info = client
+            .fetch_model_info("llama3.2:3b")
+            .await
+            .expect("fetch model info")
+            .expect("model info should be Some");
+        assert_eq!(info.context_window, None);
     }
 }

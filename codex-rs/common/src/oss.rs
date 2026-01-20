@@ -8,6 +8,13 @@ use codex_core::config::Config;
 use codex_core::protocol::DeprecationNoticeEvent;
 use std::io;
 
+/// Result from ensuring OSS provider is ready, including any discovered model info.
+#[derive(Debug, Clone, Default)]
+pub struct OssProviderReadyResult {
+    /// The discovered context window size, if available from the provider's API.
+    pub discovered_context_window: Option<i64>,
+}
+
 /// Returns the default model for a given OSS provider.
 pub fn get_default_model_for_oss_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
@@ -48,26 +55,32 @@ pub async fn ollama_chat_deprecation_notice(
 }
 
 /// Ensures the specified OSS provider is ready (models downloaded, service reachable).
+/// Returns the discovered context window if available from the provider's API.
 pub async fn ensure_oss_provider_ready(
     provider_id: &str,
     config: &Config,
-) -> Result<(), std::io::Error> {
-    match provider_id {
+) -> Result<OssProviderReadyResult, std::io::Error> {
+    let discovered_context_window = match provider_id {
         LMSTUDIO_OSS_PROVIDER_ID => {
-            codex_lmstudio::ensure_oss_ready(config)
+            let result = codex_lmstudio::ensure_oss_ready(config)
                 .await
                 .map_err(|e| std::io::Error::other(format!("OSS setup failed: {e}")))?;
+            result.discovered_context_window
         }
         OLLAMA_OSS_PROVIDER_ID | OLLAMA_CHAT_PROVIDER_ID => {
-            codex_ollama::ensure_oss_ready(config)
+            let result = codex_ollama::ensure_oss_ready(config)
                 .await
                 .map_err(|e| std::io::Error::other(format!("OSS setup failed: {e}")))?;
+            result.discovered_context_window
         }
         _ => {
             // Unknown provider, skip setup
+            None
         }
-    }
-    Ok(())
+    };
+    Ok(OssProviderReadyResult {
+        discovered_context_window,
+    })
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ mod pull;
 mod url;
 
 pub use client::OllamaClient;
+pub use client::OllamaModelInfo;
 use codex_core::ModelProviderInfo;
 use codex_core::WireApi;
 use codex_core::config::Config;
@@ -16,6 +17,13 @@ use semver::Version;
 /// Default OSS model to use when `--oss` is passed without an explicit `-m`.
 pub const DEFAULT_OSS_MODEL: &str = "gpt-oss:20b";
 
+/// Result from ensuring OSS provider is ready, including any discovered model info.
+#[derive(Debug, Clone, Default)]
+pub struct OssReadyResult {
+    /// The discovered context window size, if available from the provider's API.
+    pub discovered_context_window: Option<i64>,
+}
+
 pub struct WireApiDetection {
     pub wire_api: WireApi,
     pub version: Option<Version>,
@@ -25,7 +33,8 @@ pub struct WireApiDetection {
 ///
 /// - Ensures a local Ollama server is reachable.
 /// - Checks if the model exists locally and pulls it if missing.
-pub async fn ensure_oss_ready(config: &Config) -> std::io::Result<()> {
+/// - Returns discovered model info including context window if available.
+pub async fn ensure_oss_ready(config: &Config) -> std::io::Result<OssReadyResult> {
     // Only download when the requested model is the default OSS model (or when -m is not provided).
     let model = match config.model.as_ref() {
         Some(model) => model,
@@ -51,7 +60,36 @@ pub async fn ensure_oss_ready(config: &Config) -> std::io::Result<()> {
         }
     }
 
-    Ok(())
+    // Try to discover the context window from the model info.
+    // Only attempt if user hasn't already configured a context window.
+    let discovered_context_window = if config.model_context_window.is_none() {
+        match ollama_client.fetch_model_info(model).await {
+            Ok(Some(info)) => {
+                if let Some(ctx) = info.context_window {
+                    tracing::info!(
+                        "Discovered context window for model {}: {} tokens",
+                        model,
+                        ctx
+                    );
+                }
+                info.context_window
+            }
+            Ok(None) => {
+                tracing::debug!("No model info returned from Ollama for {}", model);
+                None
+            }
+            Err(err) => {
+                tracing::debug!("Failed to fetch model info from Ollama: {}", err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(OssReadyResult {
+        discovered_context_window,
+    })
 }
 
 fn min_responses_version() -> Version {
